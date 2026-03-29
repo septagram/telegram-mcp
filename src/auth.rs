@@ -62,7 +62,8 @@ pub async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
         );
     }
 
-    let session = Arc::new(SqliteSession::open(path.to_str().unwrap()).await?);
+    let path_str = path.to_str().context("Session path contains invalid UTF-8")?;
+    let session = Arc::new(SqliteSession::open(path_str).await?);
 
     let SenderPool {
         runner,
@@ -102,7 +103,8 @@ pub async fn interactive_auth() -> Result<()> {
 
     // Connect
     let path = session_path()?;
-    let session = Arc::new(SqliteSession::open(path.to_str().unwrap()).await?);
+    let path_str = path.to_str().context("Session path contains invalid UTF-8")?;
+    let session = Arc::new(SqliteSession::open(path_str).await?);
 
     let SenderPool {
         runner,

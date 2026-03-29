@@ -193,7 +193,8 @@ fn format_message(out: &mut String, msg: &grammers_client::message::Message, is_
         .unwrap_or_else(|| "?".into());
     let text = msg.text();
     let truncated = if text.len() > 500 {
-        format!("{}…", &text[..500])
+        let end = text.floor_char_boundary(500);
+        format!("{}…", &text[..end])
     } else {
         text.to_string()
     };
