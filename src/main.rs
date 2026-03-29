@@ -8,6 +8,7 @@
     min_specialization,
 )]
 
+mod auth;
 mod mcp;
 mod setup;
 mod tools;
@@ -26,8 +27,8 @@ fn main() -> anyhow::Result<()> {
         Some("--register") => return setup::register_mcp(),
         Some("--unregister") => return setup::unregister_mcp(),
         Some("--auth") => {
-            eprintln!("Auth not implemented yet (step 2)");
-            return Ok(());
+            let rt = tokio::runtime::Runtime::new()?;
+            return rt.block_on(auth::interactive_auth());
         }
         _ => {}
     }
