@@ -6,48 +6,53 @@ use grammers_client::Client;
 use grammers_client::SignInError;
 use grammers_mtsender::SenderPool;
 use grammers_session::storages::SqliteSession;
+use serde::{Deserialize, Serialize};
 
-const KEYRING_SERVICE: &str = "telegram-mcp";
-
-/// Where the SQLite session file lives.
-fn session_path() -> Result<PathBuf> {
+/// Where all telegram-mcp data lives.
+fn data_dir() -> Result<PathBuf> {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .context("Neither USERPROFILE nor HOME is set")?;
     let dir = PathBuf::from(home).join(".telegram-mcp");
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create {}", dir.display()))?;
-    Ok(dir.join("session.db"))
+    Ok(dir)
 }
 
-/// Store api_id and api_hash in the OS keyring.
-fn store_credentials(api_id: &str, api_hash: &str) -> Result<()> {
-    let kr_id = keyring::Entry::new(KEYRING_SERVICE, "api_id")?;
-    kr_id.set_password(api_id)?;
-    let kr_hash = keyring::Entry::new(KEYRING_SERVICE, "api_hash")?;
-    kr_hash.set_password(api_hash)?;
+fn session_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("session.db"))
+}
+
+fn config_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("config.json"))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Config {
+    api_id: i32,
+    api_hash: String,
+}
+
+fn store_config(api_id: i32, api_hash: &str) -> Result<()> {
+    let config = Config {
+        api_id,
+        api_hash: api_hash.to_string(),
+    };
+    let json = serde_json::to_string_pretty(&config)?;
+    std::fs::write(config_path()?, json).context("Failed to write config")?;
     Ok(())
 }
 
-/// Load api_id and api_hash from the OS keyring.
-pub fn load_credentials() -> Result<(i32, String)> {
-    let kr_id = keyring::Entry::new(KEYRING_SERVICE, "api_id")?;
-    let api_id: i32 = kr_id
-        .get_password()
-        .context("api_id not found in keyring — run `telegram-mcp --auth` first")?
-        .parse()
-        .context("api_id in keyring is not a valid integer")?;
-    let kr_hash = keyring::Entry::new(KEYRING_SERVICE, "api_hash")?;
-    let api_hash = kr_hash
-        .get_password()
-        .context("api_hash not found in keyring — run `telegram-mcp --auth` first")?;
-    Ok((api_id, api_hash))
+fn load_config() -> Result<Config> {
+    let path = config_path()?;
+    let json = std::fs::read_to_string(&path)
+        .with_context(|| format!("No config at {} — run `telegram-mcp --auth` first", path.display()))?;
+    serde_json::from_str(&json).context("Failed to parse config")
 }
 
-/// Connect to Telegram using a saved session. Returns (Client, pool runner task handle).
-/// The caller must tokio::spawn the runner.
+/// Connect to Telegram using a saved session.
 pub async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
-    let (api_id, _api_hash) = load_credentials()?;
+    let config = load_config()?;
     let path = session_path()?;
 
     if !path.exists() {
@@ -63,7 +68,7 @@ pub async fn connect() -> Result<(Client, tokio::task::JoinHandle<()>)> {
         runner,
         updates: _updates,
         handle,
-    } = SenderPool::new(Arc::clone(&session), api_id);
+    } = SenderPool::new(Arc::clone(&session), config.api_id);
 
     let client = Client::new(handle);
     let pool_task = tokio::spawn(async move { runner.run().await });
@@ -87,15 +92,13 @@ pub async fn interactive_auth() -> Result<()> {
     eprintln!("  4. Copy the api_id (number) and api_hash (hex string)");
     eprintln!();
 
-    // Prompt for API credentials
     let api_id_str = rpassword::prompt_password("API ID: ")?;
     let api_id: i32 = api_id_str.trim().parse().context("API ID must be a number")?;
     let api_hash = rpassword::prompt_password("API Hash: ")?;
     let api_hash = api_hash.trim().to_string();
 
-    // Store in keyring
-    store_credentials(&api_id.to_string(), &api_hash)?;
-    eprintln!("Credentials stored in OS keyring.");
+    store_config(api_id, &api_hash)?;
+    eprintln!("Credentials saved to {}", config_path()?.display());
 
     // Connect
     let path = session_path()?;
@@ -129,7 +132,6 @@ pub async fn interactive_auth() -> Result<()> {
     let code = rpassword::prompt_password("Login code (check your Telegram app): ")?;
     let code = code.trim().to_string();
 
-    // Sign in
     match client.sign_in(&token, &code).await {
         Ok(user) => {
             let name = user.first_name().unwrap_or("(no name)");
