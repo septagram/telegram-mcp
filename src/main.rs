@@ -11,8 +11,10 @@
 mod auth;
 mod mcp;
 mod setup;
+mod telegram;
 mod tools;
 
+use grammers_client::Client;
 use mcp::{
     CallToolResult, ContentItem, InitializeResult, JsonRpcRequest, JsonRpcResponse,
     ServerCapabilities, ServerInfo, ToolsCapability, ToolsListResult,
@@ -20,7 +22,7 @@ use mcp::{
 use serde_json::Value;
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
@@ -47,6 +49,22 @@ async fn serve() -> anyhow::Result<()> {
 
     info!("Starting telegram-mcp server");
 
+    // Connect to Telegram
+    let (client, _pool_task) = match auth::connect().await {
+        Ok(pair) => {
+            info!("Connected to Telegram");
+            pair
+        }
+        Err(e) => {
+            warn!("Failed to connect to Telegram: {e:#}");
+            warn!("Tools will return errors until authentication is set up.");
+            warn!("Run `telegram-mcp --auth` to authenticate.");
+            // We still start the MCP server so Claude Code sees the tools,
+            // but every tool call will fail with a helpful error.
+            return serve_without_client().await;
+        }
+    };
+
     let stdin = tokio::io::stdin();
     let reader = BufReader::new(stdin);
     let mut lines = reader.lines();
@@ -68,7 +86,7 @@ async fn serve() -> anyhow::Result<()> {
             }
         };
 
-        let response = handle_request(&request).await;
+        let response = handle_request(Some(&client), &request).await;
         if let Some(resp) = response {
             send_response(&resp);
         }
@@ -78,7 +96,41 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn handle_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
+/// Run the MCP server without a Telegram connection.
+/// Tools are listed but all calls return an auth error.
+async fn serve_without_client() -> anyhow::Result<()> {
+    let stdin = tokio::io::stdin();
+    let reader = BufReader::new(stdin);
+    let mut lines = reader.lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+
+        let request: JsonRpcRequest = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let resp = JsonRpcResponse::error(None, -32700, format!("Parse error: {e}"));
+                send_response(&resp);
+                continue;
+            }
+        };
+
+        let response = handle_request(None, &request).await;
+        if let Some(resp) = response {
+            send_response(&resp);
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_request(
+    client: Option<&Client>,
+    req: &JsonRpcRequest,
+) -> Option<JsonRpcResponse> {
     let id = req.id.clone();
 
     match req.method.as_str() {
@@ -129,7 +181,20 @@ async fn handle_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
 
             info!(tool = %tool_name, "Tool call");
 
-            match tools::handle_tool_call(tool_name, &arguments).await {
+            let Some(client) = client else {
+                let error_result = CallToolResult {
+                    content: vec![ContentItem::Text {
+                        text: "Error: Not connected to Telegram. Run `telegram-mcp --auth` to authenticate, then restart Claude Code.".into(),
+                    }],
+                    is_error: true,
+                };
+                return Some(JsonRpcResponse::success(
+                    id,
+                    serde_json::to_value(error_result).unwrap(),
+                ));
+            };
+
+            match tools::handle_tool_call(client, tool_name, &arguments).await {
                 Ok(result) => Some(JsonRpcResponse::success(
                     id,
                     serde_json::to_value(result).unwrap(),
